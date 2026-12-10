@@ -1,0 +1,62 @@
+name: Publish Debian test image
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/publish-image.yml
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: New release tag (use a new tag to refresh the image)
+        required: true
+        default: debian-13-nocloud-arm64-v1
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-debian-test-image
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    if: github.ref == 'refs/heads/main'
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_TAG: ${{ inputs.release_tag || 'debian-13-nocloud-arm64-v1' }}
+      IMAGE: debian-13-nocloud-arm64.qcow2
+      SOURCE: https://cloud.debian.org/images/cloud/trixie/latest
+    steps:
+      - name: Download, verify and publish image
+        shell: bash
+        run: |
+          set -euo pipefail
+          git check-ref-format "refs/tags/$RELEASE_TAG"
+          if release=$(gh release view "$RELEASE_TAG" --json isDraft,assets 2>/dev/null); then
+            if jq -e --arg image "$IMAGE" '.isDraft == false and ([.assets[].name] | index($image) != null and index($image + ".sha512") != null)' <<< "$release" >/dev/null; then
+              echo "Release $RELEASE_TAG already exists; leaving its assets unchanged."
+              exit 0
+            fi
+            echo "Release $RELEASE_TAG exists but is incomplete or a draft. Inspect it before retrying." >&2
+            exit 1
+          fi
+
+          work=$(mktemp -d)
+          cd "$work"
+          download() {
+            curl --fail --location --silent --show-error --retry 3 --retry-all-errors --connect-timeout 20 --max-time 300 "$@"
+          }
+          download "$SOURCE/SHA512SUMS" -o SHA512SUMS
+          awk -v file="$IMAGE" '$2 == file || $2 == "*" file || $2 == "./" file || $2 == "*./" file {print $1 "  " file}' SHA512SUMS > "$IMAGE.sha512"
+          test "$(wc -l < "$IMAGE.sha512")" -eq 1
+          download "$SOURCE/$IMAGE" -o "$IMAGE"
+          sha512sum --check "$IMAGE.sha512"
+          gh release create "$RELEASE_TAG" "$IMAGE" "$IMAGE.sha512" \
+            --target "$GITHUB_SHA" \
+            --title "$RELEASE_TAG" \
+            --notes "Mirrored from $SOURCE/$IMAGE; verified against Debian's SHA512SUMS. Published assets are not overwritten by this workflow."
